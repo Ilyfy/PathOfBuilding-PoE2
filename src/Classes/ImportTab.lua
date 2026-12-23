@@ -214,7 +214,7 @@ function ImportTabClass:ImportTab(build)
 			return
 		end
 
-		if not self.build.dbFileName then
+		if not self.build.dbFileName and self.controls.importCodeMode.selIndex ~= 3 and self.controls.importCodeMode.selIndex ~= 4 then
 			self.controls.importCodeMode.selIndex = 2
 		end
 
@@ -272,6 +272,276 @@ function ImportTabClass:ImportTab(build)
 		self.importCodeXML = xmlText
 	end
 
+	local function findXMLChild(parent, elem, attrName, attrValue)
+		if not parent then
+			return nil
+		end
+		for _, node in ipairs(parent) do
+			if type(node) == "table" and node.elem == elem then
+				if not attrName or (node.attrib and (
+					attrValue == nil and true or
+					type(attrValue) == "number" and tonumber(node.attrib[attrName]) == attrValue or
+					node.attrib[attrName] == attrValue)) then
+					return node
+				end
+			end
+		end
+		return nil
+	end
+
+	local function maxXMLNumericId(parent, elem)
+		local maxId = 0
+		if parent then
+			for _, node in ipairs(parent) do
+				if type(node) == "table" and node.elem == elem and node.attrib then
+					local id = tonumber(node.attrib.id)
+					if id and id > maxId then
+						maxId = id
+					end
+				end
+			end
+		end
+		return maxId
+	end
+
+	local function getUsedLoadoutNames(build)
+		local usedNames = {}
+		for _, spec in ipairs(build.treeTab.specList) do
+			if spec.title then
+				usedNames[spec.title] = true
+			end
+		end
+		for _, set in pairs(build.itemsTab.itemSets) do
+			if set.title then
+				usedNames[set.title] = true
+			end
+		end
+		for _, set in pairs(build.skillsTab.skillSets) do
+			if set.title then
+				usedNames[set.title] = true
+			end
+		end
+		for _, set in pairs(build.configTab.configSets) do
+			if set.title then
+				usedNames[set.title] = true
+			end
+		end
+		return usedNames
+	end
+
+	local function isGenericLoadoutName(name)
+		return not name or name == ""
+			or name == "Default"
+			or name == "Imported"
+			or name == "Imported build"
+			or name == "Unnamed build"
+	end
+
+	local function uniqueLoadoutName(build, desiredName)
+		local usedNames = getUsedLoadoutNames(build)
+		local baseName = (desiredName or ""):match("^%s*(.-)%s*$")
+		baseName = baseName:gsub("[{}]", ""):match("^%s*(.-)%s*$")
+		if isGenericLoadoutName(baseName) then
+			local index = 1
+			while usedNames["Stage " .. index] do
+				index = index + 1
+			end
+			return "Stage " .. index
+		end
+		local name = baseName
+		local suffix = 2
+		while usedNames[name] do
+			name = baseName .. " (" .. suffix .. ")"
+			suffix = suffix + 1
+		end
+		return name
+	end
+
+	local function getImportedSections(root)
+		local items = findXMLChild(root, "Items")
+		local skills = findXMLChild(root, "Skills")
+		local config = findXMLChild(root, "Config")
+		local tree = findXMLChild(root, "Tree")
+		if not (items and skills and config and tree) then
+			return nil
+		end
+		local activeItemSetId = tonumber(items.attrib and items.attrib.activeItemSet) or 1
+		local itemSet = findXMLChild(items, "ItemSet", "id", activeItemSetId)
+			or findXMLChild(items, "ItemSet")
+		local activeSkillSetId = tonumber(skills.attrib and skills.attrib.activeSkillSet) or 1
+		local skillSet = findXMLChild(skills, "SkillSet", "id", activeSkillSetId)
+			or findXMLChild(skills, "SkillSet")
+		local activeConfigSetId = tonumber(config.attrib and config.attrib.activeConfigSet) or 1
+		local configSet = findXMLChild(config, "ConfigSet", "id", activeConfigSetId)
+			or findXMLChild(config, "ConfigSet")
+		local activeSpecIndex = tonumber(tree.attrib and tree.attrib.activeSpec) or 1
+		local specs = {}
+		for _, node in ipairs(tree) do
+			if type(node) == "table" and node.elem == "Spec" then
+				t_insert(specs, node)
+			end
+		end
+		local spec = specs[activeSpecIndex] or specs[1]
+		if not spec then
+			return nil
+		end
+		return {
+			items = items,
+			skills = skills,
+			config = config,
+			tree = tree,
+			itemSet = itemSet,
+			skillSet = skillSet,
+			configSet = configSet,
+			spec = spec,
+		}
+	end
+
+	local function getImportedDesiredName(sections)
+		local desiredName = sections.spec.attrib and sections.spec.attrib.title
+		if isGenericLoadoutName(desiredName) then
+			desiredName = (sections.itemSet and sections.itemSet.attrib and sections.itemSet.attrib.title)
+				or (sections.skillSet and sections.skillSet.attrib and sections.skillSet.attrib.title)
+				or (sections.configSet and sections.configSet.attrib and sections.configSet.attrib.title)
+		end
+		return desiredName
+	end
+
+	local function mergeImportedBuildAsLoadout(currentXML, importedXML, overrideName)
+		local curDoc, curErr = common.xml.ParseXML(currentXML)
+		if not curDoc or not curDoc[1] or curDoc[1].elem ~= "PathOfBuilding2" then
+			return nil, curErr or "invalid current build XML"
+		end
+		local impDoc, impErr = common.xml.ParseXML(importedXML)
+		if not impDoc or not impDoc[1] or impDoc[1].elem ~= "PathOfBuilding2" then
+			return nil, impErr or "invalid imported build XML"
+		end
+		local curRoot, impRoot = curDoc[1], impDoc[1]
+
+		local curItems = findXMLChild(curRoot, "Items")
+		local curSkills = findXMLChild(curRoot, "Skills")
+		local curConfig = findXMLChild(curRoot, "Config")
+		local curTree = findXMLChild(curRoot, "Tree")
+		local imp = getImportedSections(impRoot)
+		if not (curItems and curSkills and curConfig and curTree and imp) then
+			return nil, "build is missing required sections"
+		end
+		local impItems = imp.items
+		local impSkills = imp.skills
+		local impConfig = imp.config
+		local impTree = imp.tree
+		local impItemSet = imp.itemSet
+		local impSkillSet = imp.skillSet
+		local impConfigSet = imp.configSet
+		local impSpec = imp.spec
+
+		local loadoutName
+		if overrideName and overrideName:match("%S") then
+			loadoutName = overrideName:match("^%s*(.-)%s*$")
+		else
+			loadoutName = uniqueLoadoutName(self.build, getImportedDesiredName(imp))
+		end
+
+		-- Import items with new IDs so they cannot collide with current items
+		local itemIdMap = {}
+		local nextItemId = maxXMLNumericId(curItems, "Item") + 1
+		for _, node in ipairs(impItems) do
+			if type(node) == "table" and node.elem == "Item" and node.attrib then
+				local oldId = tonumber(node.attrib.id)
+				if oldId then
+					itemIdMap[oldId] = nextItemId
+					node.attrib.id = tostring(nextItemId)
+					nextItemId = nextItemId + 1
+					t_insert(curItems, node)
+				end
+			end
+		end
+
+		local newItemSetId = maxXMLNumericId(curItems, "ItemSet") + 1
+		if impItemSet then
+			for _, child in ipairs(impItemSet) do
+				if type(child) == "table" and child.elem == "Slot" and child.attrib then
+					local oldId = tonumber(child.attrib.itemId) or 0
+					child.attrib.itemId = tostring(oldId > 0 and (itemIdMap[oldId] or 0) or 0)
+				end
+			end
+		else
+			impItemSet = { elem = "ItemSet", attrib = { weaponSet = "1" }, empty = true }
+		end
+		impItemSet.attrib = impItemSet.attrib or {}
+		impItemSet.attrib.id = tostring(newItemSetId)
+		impItemSet.attrib.title = loadoutName
+		t_insert(curItems, impItemSet)
+		curItems.attrib = curItems.attrib or {}
+		curItems.attrib.activeItemSet = tostring(newItemSetId)
+
+		-- Import skills under a new skill set
+		local newSkillSetId = maxXMLNumericId(curSkills, "SkillSet") + 1
+		if not impSkillSet then
+			impSkillSet = { elem = "SkillSet", attrib = {} }
+			for _, node in ipairs(impSkills) do
+				if type(node) == "table" and node.elem == "Skill" then
+					t_insert(impSkillSet, node)
+				end
+			end
+		end
+		impSkillSet.attrib = impSkillSet.attrib or {}
+		impSkillSet.attrib.id = tostring(newSkillSetId)
+		impSkillSet.attrib.title = loadoutName
+		t_insert(curSkills, impSkillSet)
+		curSkills.attrib = curSkills.attrib or {}
+		curSkills.attrib.activeSkillSet = tostring(newSkillSetId)
+
+		-- Import configuration under a new config set
+		local newConfigSetId = maxXMLNumericId(curConfig, "ConfigSet") + 1
+		if not impConfigSet then
+			impConfigSet = { elem = "ConfigSet", attrib = {} }
+			for _, node in ipairs(impConfig) do
+				if type(node) == "table" and (node.elem == "Input" or node.elem == "Placeholder" or node.elem == "CustomModifierBlock") then
+					t_insert(impConfigSet, node)
+				end
+			end
+		elseif impConfigSet.empty then
+			impConfigSet.empty = nil
+		end
+		impConfigSet.attrib = impConfigSet.attrib or {}
+		impConfigSet.attrib.id = tostring(newConfigSetId)
+		impConfigSet.attrib.title = loadoutName
+		t_insert(curConfig, impConfigSet)
+		curConfig.attrib = curConfig.attrib or {}
+		curConfig.attrib.activeConfigSet = tostring(newConfigSetId)
+
+		-- Import passive tree as a new spec, remapping jewel item IDs
+		for _, child in ipairs(impSpec) do
+			if type(child) == "table" and child.elem == "Sockets" then
+				for _, socket in ipairs(child) do
+					if type(socket) == "table" and socket.elem == "Socket" and socket.attrib and socket.attrib.itemId then
+						local oldId = tonumber(socket.attrib.itemId) or 0
+						socket.attrib.itemId = tostring(oldId > 0 and (itemIdMap[oldId] or 0) or 0)
+					end
+				end
+			end
+		end
+		impSpec.attrib = impSpec.attrib or {}
+		impSpec.attrib.title = loadoutName
+		local newSpecIndex = 0
+		for _, node in ipairs(curTree) do
+			if type(node) == "table" and node.elem == "Spec" then
+				newSpecIndex = newSpecIndex + 1
+			end
+		end
+		newSpecIndex = newSpecIndex + 1
+		t_insert(curTree, impSpec)
+		curTree.attrib = curTree.attrib or {}
+		curTree.attrib.activeSpec = tostring(newSpecIndex)
+
+		local mergedXML, composeErr = common.xml.ComposeXML(curRoot)
+		if not mergedXML then
+			return nil, composeErr
+		end
+		return mergedXML, loadoutName
+	end
+
 	local importSelectedBuild = function()
 		if not self.importCodeValid or self.importCodeFetching then
 			return
@@ -292,6 +562,49 @@ function ImportTabClass:ImportTab(build)
 					main:OpenMessagePopup("Import Error", "Failed to import build for comparison.")
 				end
 			end
+		elseif self.controls.importCodeMode.selIndex == 4 then
+			-- Import as a new loadout (stage) in the current build
+			local importedXML = self.importCodeXML
+			local impDoc = common.xml.ParseXML(importedXML)
+			local impSections
+			if impDoc and impDoc[1] and impDoc[1].elem == "PathOfBuilding2" then
+				impSections = getImportedSections(impDoc[1])
+			end
+			if not impSections then
+				main:OpenMessagePopup("Import Error", "Invalid build code.")
+				return
+			end
+			local usedNames = getUsedLoadoutNames(self.build)
+			local defaultName = uniqueLoadoutName(self.build, getImportedDesiredName(impSections))
+			local controls = {}
+			controls.label = new("LabelControl"):LabelControl(nil, { 0, 20, 0, 16 }, "^7Enter a name for the new stage:")
+			controls.edit = new("EditControl"):EditControl(nil, { 0, 40, 350, 20 }, defaultName, nil, nil, 100, function(buf)
+				local trimmed = buf:match("^%s*(.-)%s*$")
+				controls.save.enabled = trimmed ~= "" and not trimmed:find("[{}]") and not usedNames[trimmed]
+			end)
+			controls.save = new("ButtonControl"):ButtonControl(nil, { -45, 70, 80, 20 }, "Import", function()
+				main:ClosePopup()
+				local currentXML = self.build:SaveDB("code")
+				if not currentXML then
+					main:OpenMessagePopup("Import Error", "Failed to save current build for import.")
+					return
+				end
+				local mergedXML, result = mergeImportedBuildAsLoadout(currentXML, importedXML, controls.edit.buf)
+				if not mergedXML then
+					main:OpenMessagePopup("Import Error", "Failed to import build as new stage:\n" .. tostring(result))
+					return
+				end
+				local dbFileName, buildName, importLink = self.build.dbFileName, self.build.buildName, self.build.importLink
+				self.build:Shutdown()
+				self.build:Init(dbFileName, buildName, mergedXML, false, importLink)
+				self.build.viewMode = "TREE"
+			end)
+			local trimmedDefault = defaultName:match("^%s*(.-)%s*$")
+			controls.save.enabled = trimmedDefault ~= "" and not trimmedDefault:find("[{}]") and not usedNames[trimmedDefault]
+			controls.cancel = new("ButtonControl"):ButtonControl(nil, { 45, 70, 80, 20 }, "Cancel", function()
+				main:ClosePopup()
+			end)
+			main:OpenPopup(390, 110, "Import as New Stage", controls, "save", "edit", "cancel")
 		else
 			self.build:Shutdown()
 			self.build:Init(false, "Imported build", self.importCodeXML, false, self.importCodeSite and self.controls.importCodeIn.buf or nil)
@@ -309,9 +622,9 @@ function ImportTabClass:ImportTab(build)
 	self.controls.importCodeState.label = function()
 		return self.importCodeDetail or ""
 	end
-	self.controls.importCodeMode = new("DropDownControl"):DropDownControl({ "TOPLEFT", self.controls.importCodeIn, "BOTTOMLEFT" }, { 0, 4, 200, 20 }, { "Import to this build", "Import to a new build", "Import as comparison" })
+	self.controls.importCodeMode = new("DropDownControl"):DropDownControl({ "TOPLEFT", self.controls.importCodeIn, "BOTTOMLEFT" }, { 0, 4, 200, 20 }, { "Import to this build", "Import to a new build", "Import as comparison", "Import as new stage" })
 	self.controls.importCodeMode.enabled = function()
-		return (self.build.dbFileName or self.controls.importCodeMode.selIndex == 3) and self.importCodeValid
+		return (self.build.dbFileName or self.controls.importCodeMode.selIndex == 3 or self.controls.importCodeMode.selIndex == 4) and self.importCodeValid
 	end
 	self.controls.importCodeGo = new("ButtonControl"):ButtonControl({ "LEFT", self.controls.importCodeMode, "RIGHT" }, { 8, 0, 160, 20 }, "Import", function()
 		if self.importCodeSite and not self.importCodeXML then
